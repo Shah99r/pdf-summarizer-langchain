@@ -1,0 +1,9 @@
+.venv
+.env
+.files
+.chainlit
+vector_store
+__pycache__
+*.pyc
+22-Cells-in-Nuremberg.pdf
+chainlit.md
