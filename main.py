@@ -8,27 +8,30 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnablePassthrough
 from langchain_core.output_parsers import StrOutputParser
 from langfuse.langchain import CallbackHandler
-
+from langfuse import Langfuse
 
 load_dotenv()
+langfuse = Langfuse()
 VECTOR_DB_PATH = "./vector_store"
-
+pdf_path = "22-Cells-in-Nuremberg.pdf"
 
 # ── Vector store bootstrap (runs once at startup) ──────────────────────────────
 
 if not os.path.exists(VECTOR_DB_PATH):
     print("Creating vector database from PDF...")
     documents = extract_documents()
+    print(f'Extracted {len(documents)} documents..')
     split_docs = split_documents(documents)
+    print(f"Split documents into {len(split_docs)} parts")
     create_vector_store(split_docs)
     print("Vector DB created.\n")
 
 
-# ── Shared components ──────────────────────────────────────────────────────────
+# ── Shared components (langchain) ──────────────────────────────────────────────────────────
 
 retriever = get_retriever(k=5)
 
-llm = OllamaLLM(model="llama3.2", temperature=0.3, num_predict=500)
+LLM = OllamaLLM(model="llama3.2", temperature=0.3, num_predict=500)
 
 langfuse_handler = CallbackHandler()
 
@@ -40,14 +43,9 @@ _cached_summaries: list[str] | None = None
 
 # ── Intent detection ───────────────────────────────────────────────────────────
 
-INTENT_PROMPT = """Classify the user message into exactly one of these intents:
-  SUMMARY  – the user wants a summary, overview, or general description of the book
-  QA       – the user wants a specific question answered about the book
-
-Reply with ONLY the single word: SUMMARY or QA
-
-User message: {question}
-Intent:"""
+INTENT_PROMPT = langfuse.get_prompt("intent_prompt")
+INTENT_PROMPT = INTENT_PROMPT.get_langchain_prompt()
+INTENT_PROMPT = ChatPromptTemplate.from_template(INTENT_PROMPT)
 
 
 def detect_intent(question: str) -> str:
@@ -56,42 +54,13 @@ def detect_intent(question: str) -> str:
 
 
 # ── Prompts & chain ────────────────────────────────────────────────────────────
+SUMMARY_PROMPT = langfuse.get_prompt("summary_prompt")
+SUMMARY_PROMPT = SUMMARY_PROMPT.get_langchain_prompt()
+SUMMARY_PROMPT = ChatPromptTemplate.from_template(SUMMARY_PROMPT)
 
-SUMMARY_SYNTHESIS_PROMPT = """You are given summaries of {n} thematic sections of a book.
-Synthesise them into a single, coherent overview of the entire book.
-
-Cover:
-- The main subject and purpose of the book
-- Key themes and ideas
-- Important events or arguments
-- Overall conclusions
-
-Section summaries:
-{summaries}
-
-Book overview:"""
-
-QA_TEMPLATE = """You are an intelligent assistant that answers questions based on a book.
-
-Use the provided context to answer the question.
-You can also make inferences to give appropriate answers.
-
-Context:
-{context}
-
-Question:
-{question}
-
-Instructions:
-- Answer based on the context
-- If the answer is not found, say: "I could not find this in the book" but also elaborate on the closest answer you found
-- Be clear and concise
-- If you do not understand the question, tell it to the user and ask for a better question
-- If possible, mention the page number
-
-Answer:"""
-
-qa_prompt = ChatPromptTemplate.from_template(QA_TEMPLATE)
+QA_PROMPT = langfuse.get_prompt("qa_prompt")
+QA_PROMPT = QA_PROMPT.get_langchain_prompt()
+QA_PROMPT = ChatPromptTemplate.from_template(QA_PROMPT)
 
 
 def format_docs(docs):
@@ -106,8 +75,8 @@ rag_chain = (
         "context": retriever | format_docs,
         "question": RunnablePassthrough(),
     }
-    | qa_prompt
-    | llm
+    | QA_PROMPT
+    | LLM
     | StrOutputParser()
 )
 
@@ -153,15 +122,15 @@ async def on_message(message: cl.Message):
 
         if _cached_summaries is None:
             _cached_summaries = await cl.make_async(generate_cluster_summaries)(
-                n_clusters=12,
-                top_k=5,
+                n_clusters=5,
+                top_k=3,
                 callbacks=[langfuse_handler],
             )
 
         combined = "\n\n".join(
             f"[Section {i + 1}]: {s}" for i, s in enumerate(_cached_summaries)
         )
-        synthesis_prompt = SUMMARY_SYNTHESIS_PROMPT.format(
+        synthesis_prompt = SUMMARY_PROMPT.format(
             n=len(_cached_summaries),
             summaries=combined,
         )

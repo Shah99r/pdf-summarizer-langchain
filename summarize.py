@@ -31,6 +31,15 @@ def get_all_documents() -> Tuple[List[Document], np.ndarray]:
     if not result["documents"]:
         raise ValueError("Vector store is empty. Run ingestion first.")
 
+    if result["embeddings"] is None or len(result["embeddings"]) == 0:
+        raise ValueError(
+            "Embeddings not stored in Chroma collection. "
+            "Delete your vector store and rebuild."
+        )
+
+    print(f"  Documents: {len(result['documents'])}")
+    print(f"  Embedding matrix: {len(result['embeddings'])} x {len(result['embeddings'][0])}")
+
     documents = [
         Document(page_content=text, metadata=meta)
         for text, meta in zip(result["documents"], result["metadatas"])
@@ -156,6 +165,9 @@ def generate_cluster_summaries(n_clusters: int = 12, top_k: int = 5, callbacks: 
 
     print(f"Clustering into {n_clusters} groups...")
     labels, centroids = cluster_embeddings(vectors, n_clusters)
+    print(f"Unique labels: {np.unique(labels)}")
+    print(f"Label distribution: {np.bincount(labels)}")
+    print(f"Centroids shape: {centroids.shape}")
 
     print("Selecting centroid-representative documents per cluster...")
     representatives = get_centroid_representatives(
@@ -163,11 +175,18 @@ def generate_cluster_summaries(n_clusters: int = 12, top_k: int = 5, callbacks: 
     )
 
     summaries: List[str] = []
+    print(f"Representatives keys: {sorted(representatives.keys())}")
+    print(f"Representatives counts: {[(k, len(v)) for k, v in representatives.items()]}")
     for cluster_id in sorted(representatives.keys()):
-        docs = representatives[cluster_id]
-        print(f"  Summarising cluster {cluster_id:>2}  ({len(docs)} representative docs)...")
-        summary = summarize_cluster(docs, cluster_id, callbacks=callbacks)
-        summaries.append(summary)
+        cluster_nodes = representatives[cluster_id]
+        print(f"  Summarising cluster {cluster_id:>2}  ({len(cluster_nodes)} representative nodes)...")
+        try:
+            summary = summarize_cluster(cluster_nodes, cluster_id)
+            print(f"  ✓ Cluster {cluster_id} done: {summary[:50]}...")
+            summaries.append(summary)
+        except Exception as e:
+            print(f"  ✗ Cluster {cluster_id} FAILED: {type(e).__name__}: {e}")
+            summaries.append("")  
 
     print(f"\nDone. Generated {len(summaries)} cluster summaries.")
     return summaries

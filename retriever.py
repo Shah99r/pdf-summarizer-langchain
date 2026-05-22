@@ -1,7 +1,12 @@
 import os
 from dotenv import load_dotenv
 from typing import List
-from langchain_community.document_loaders import PyPDFLoader
+from marker.converters.pdf import PdfConverter
+from marker.models import create_model_dict
+from marker.output import text_from_rendered
+import re
+# from pypdf import PdfWriter, PdfReader
+import tempfile
 from langchain_core.documents import Document
 from langchain_ollama import OllamaEmbeddings
 from langchain_chroma import Chroma
@@ -12,33 +17,66 @@ VECTOR_DB_PATH = "./vector_store"
 pdf_path = "22-Cells-in-Nuremberg.pdf"
 embeddings = OllamaEmbeddings(model="mxbai-embed-large")
 
-def extract_documents():
-    """
-    Load PDF and convert into LangChain Documents efficiently.
-    """
-    loader = PyPDFLoader(pdf_path)
 
-    pages = loader.load()
+# _converter = None
 
+def get_converter():
+    global _converter
+    if _converter is None:
+        _converter = PdfConverter(
+            artifact_dict=create_model_dict(),
+            config={
+                "force_ocr": True,
+                "output_format": "markdown",
+                "paginate_output": True,
+                "page_range": "17-37",
+            }
+        )
+    return _converter
+
+
+def extract_documents() -> list[Document]:
+    converter = PdfConverter(
+        artifact_dict=create_model_dict(),
+        config={
+            "force_ocr": True,
+            "output_format": "markdown",
+            "paginate_output": True,
+            "page_range": list(range(30, 33)),
+        }
+    )
     documents = []
+    rendered = converter(pdf_path)
+    text, _, images = text_from_rendered(rendered)
+    print(f"Raw extracted text length: {len(text)}")
 
-    for page in pages:
-        text = page.page_content.strip()
+    # Marker paginated output often inserts separators like:
+    # \n\n{30}------------------------------------------------\n\n
+    pages = re.split(r'\n\n\{\d+\}\s*-+\n\n', text)
+    if len(pages) == 1:
+        pages = re.split(r'\n\n\d+\s*-+\n\n', text)
 
-        if not text:
+    print(f"Detected page chunks: {len(pages)}")
+
+    for i, page_text in enumerate(pages):
+        page_text = page_text.strip()
+        if not page_text:
+            print(f"Skipping empty page chunk {i+30}")
             continue
 
-        metadata = {
-            "source": "22 Cells in Nuremberg",
-            "page": page.metadata.get("page", 0)
-        }
-
+        print(f"Appending page {i+30} with {len(page_text)} chars to documents")
         documents.append(
             Document(
-                page_content=text,
-                metadata=metadata
+                page_content=page_text,
+                metadata={
+                    "source": os.path.basename(pdf_path),
+                    "page": i + 30,
+                },
             )
         )
+        print(f"--- Page {30 + i} ---")
+        print(page_text)
+        print()
 
     return documents
 
