@@ -135,7 +135,7 @@ async def on_message(message: cl.Message):
             summaries=combined,
         )
 
-        response = await cl.make_async(llm.invoke)(
+        response = await cl.make_async(LLM.invoke)(
             synthesis_prompt,
             config={
                 "callbacks": [langfuse_handler],
