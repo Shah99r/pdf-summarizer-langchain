@@ -1,88 +1,25 @@
 from dotenv import load_dotenv
-import os
-import chainlit as cl
-from retriever import extract_documents, split_documents, create_vector_store, get_retriever
-from summarize import generate_cluster_summaries
-from langchain_ollama import OllamaLLM
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
-from langchain_core.output_parsers import StrOutputParser
-from langfuse.langchain import CallbackHandler
-from langfuse import Langfuse
-
 load_dotenv()
-langfuse = Langfuse()
-VECTOR_DB_PATH = "./vector_store"
-pdf_path = "22-Cells-in-Nuremberg.pdf"
+
+import chainlit as cl
+from app.data_ingestor import ingestor
+from app.query_expander import query_expander
+from app.rag_pipeline import rag_pipeline
+from app.summarizer import summarizer
+from app.langfuse import langfuse_handler
+from app.prompts import get_summary_prompt
+from app.models import ai_models, SUMMARY_RESPONSE_LLM
+
 
 # ── Vector store bootstrap (runs once at startup) ──────────────────────────────
-
-if not os.path.exists(VECTOR_DB_PATH):
-    print("Creating vector database from PDF...")
-    documents = extract_documents()
-    print(f'Extracted {len(documents)} documents..')
-    split_docs = split_documents(documents)
-    print(f"Split documents into {len(split_docs)} parts")
-    create_vector_store(split_docs)
-    print("Vector DB created.\n")
-
-
-# ── Shared components (langchain) ──────────────────────────────────────────────────────────
-
-retriever = get_retriever(k=5)
-
-LLM = OllamaLLM(model="llama3.2", temperature=0.3, num_predict=500)
-
-langfuse_handler = CallbackHandler()
-
-classifier_llm = OllamaLLM(model="llama3.2", temperature=0.0, num_predict=5)
+ingestor.initialize_vector_db()
 
 # Module-level summary cache — survives across user sessions in the same process
 _cached_summaries: list[str] | None = None
 
-
-# ── Intent detection ───────────────────────────────────────────────────────────
-
-INTENT_PROMPT = langfuse.get_prompt("intent_prompt")
-INTENT_PROMPT = INTENT_PROMPT.get_langchain_prompt()
-INTENT_PROMPT = ChatPromptTemplate.from_template(INTENT_PROMPT)
-
-
-def detect_intent(question: str) -> str:
-    raw = classifier_llm.invoke(INTENT_PROMPT.format(question=question))
-    return "SUMMARY" if "SUMMARY" in raw.strip().upper() else "QA"
-
-
-# ── Prompts & chain ────────────────────────────────────────────────────────────
-SUMMARY_PROMPT = langfuse.get_prompt("summary_prompt")
-SUMMARY_PROMPT = SUMMARY_PROMPT.get_langchain_prompt()
-SUMMARY_PROMPT = ChatPromptTemplate.from_template(SUMMARY_PROMPT)
-
-QA_PROMPT = langfuse.get_prompt("qa_prompt")
-QA_PROMPT = QA_PROMPT.get_langchain_prompt()
-QA_PROMPT = ChatPromptTemplate.from_template(QA_PROMPT)
-
-
-def format_docs(docs):
-    return "\n\n".join(
-        f"(Page {doc.metadata.get('page', '?')})\n{doc.page_content}"
-        for doc in docs
-    )
-
-
-rag_chain = (
-    {
-        "context": retriever | format_docs,
-        "question": RunnablePassthrough(),
-    }
-    | QA_PROMPT
-    | LLM
-    | StrOutputParser()
-)
-
+rag_chain = rag_pipeline.get_rag_chain()
 
 # ── Chainlit hooks ─────────────────────────────────────────────────────────────
-
 @cl.on_chat_start
 async def on_chat_start():
     """
@@ -109,7 +46,7 @@ async def on_message(message: cl.Message):
     global _cached_summaries
 
     question = message.content.strip()
-    intent = detect_intent(question)
+    intent = query_expander.detect_intent(question)
 
     # Show a typing indicator while we work
     async with cl.Step(name=f"Intent → {intent}", show_input=False) as step:
@@ -121,7 +58,7 @@ async def on_message(message: cl.Message):
         await status_msg.send()
 
         if _cached_summaries is None:
-            _cached_summaries = await cl.make_async(generate_cluster_summaries)(
+            _cached_summaries = await cl.make_async(summarizer.generate_cluster_summaries)(
                 n_clusters=5,
                 top_k=3,
                 callbacks=[langfuse_handler],
@@ -130,12 +67,14 @@ async def on_message(message: cl.Message):
         combined = "\n\n".join(
             f"[Section {i + 1}]: {s}" for i, s in enumerate(_cached_summaries)
         )
+
+        SUMMARY_PROMPT = get_summary_prompt()
         synthesis_prompt = SUMMARY_PROMPT.format(
             n=len(_cached_summaries),
             summaries=combined,
         )
 
-        response = await cl.make_async(llm.invoke)(
+        response = await cl.make_async(ai_models[SUMMARY_RESPONSE_LLM].invoke)(
             synthesis_prompt,
             config={
                 "callbacks": [langfuse_handler],
